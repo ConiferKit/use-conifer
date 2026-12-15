@@ -74,6 +74,16 @@ pass for a finished one.
 
 ### Fixed
 
+- Python `Conifer.stream()` let raw `urllib.error.URLError`, `TimeoutError` and
+  `OSError` escape when the gateway was unreachable, the connection timed out,
+  or the TLS certificate could not be verified. It now raises
+  `ConiferConnectionError` or `ConiferTimeoutError`, with the same trust-store
+  hint as `chat()`, so `except ConiferError` catches a stream failure as it
+  does on the TypeScript client. A read that stalls mid-stream also raises
+  `ConiferTimeoutError`. In Python, `chat()` now reports a connect or read
+  timeout that `urllib` wraps in `URLError` as `ConiferTimeoutError` rather
+  than `ConiferConnectionError`.
+
 - Non-streaming calls still running at 285 s were misread. The gateway now
   answers them with a provisional `200` marked `x-conifer-keepalive:
   committed`, sends whitespace heartbeats, and then sends the real body with

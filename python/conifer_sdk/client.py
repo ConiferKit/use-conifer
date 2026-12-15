@@ -127,6 +127,25 @@ class Conifer:
 
     # ------------------------------------------------------------- transport
 
+    def _transport_error(self, cause: OSError, url: str) -> ConiferError:
+        """Map a socket-level failure to the SDK's vocabulary. ``request`` and the
+        stream open share it, so a timeout or an unreachable gateway reads the
+        same on every path. ``urlopen`` reports a connect or read timeout as
+        ``URLError(TimeoutError)``, so the reason is unwrapped before the test."""
+        if isinstance(cause, TimeoutError) or isinstance(getattr(cause, "reason", None), TimeoutError):
+            return ConiferTimeoutError(
+                f"no response within {self.timeout}s; the turn may still have been served and billed"
+            )
+        if is_cert_failure(cause):
+            return ConiferConnectionError(
+                f"TLS certificate verification failed for {url}. This Python has no "
+                "usable CA trust store, so it cannot verify ANY https host. On macOS "
+                'run "/Applications/Python 3.x/Install Certificates.command", or '
+                "`pip install certifi`. The gateway itself is reachable.",
+                cause,
+            )
+        return ConiferConnectionError(f"could not reach the gateway at {url}", cause)
+
     def request(
         self,
         method: str,
@@ -151,24 +170,10 @@ class Conifer:
         for attempt in range(self.max_retries + 1):
             try:
                 status, response_headers, text = self._transport(method, url, merged, payload, self.timeout)
-            except TimeoutError as cause:
-                last = ConiferTimeoutError(
-                    f"no response within {self.timeout}s; the turn may still have been served and billed"
-                )
-                if attempt < self.max_retries:
-                    time.sleep(backoff_seconds(attempt))
-                    continue
-                raise last from cause
             except OSError as cause:
-                if is_cert_failure(cause):
-                    raise ConiferConnectionError(
-                        f"TLS certificate verification failed for {url}. This Python has no "
-                        "usable CA trust store, so it cannot verify ANY https host. On macOS "
-                        'run "/Applications/Python 3.x/Install Certificates.command", or '
-                        "`pip install certifi`. The gateway itself is reachable.",
-                        cause,
-                    ) from cause
-                last = ConiferConnectionError(f"could not reach the gateway at {url}", cause)
+                last = self._transport_error(cause, url)
+                if isinstance(last, ConiferConnectionError) and is_cert_failure(cause):
+                    raise last from cause
                 if attempt < self.max_retries:
                     time.sleep(backoff_seconds(attempt))
                     continue
@@ -257,6 +262,8 @@ class Conifer:
                 if chunk.get("error") is not None and "choices" not in chunk:
                     raise error_from(response.status, chunk, {k.lower(): v for k, v in response.headers.items()})
                 yield chunk
+        except TimeoutError as cause:
+            raise self._transport_error(cause, f"{self.base_url}/v1/chat/completions") from cause
         finally:
             response.close()
 
@@ -275,6 +282,8 @@ class Conifer:
                 parse_json(error.read().decode("utf-8"), error.code),
                 {k.lower(): v for k, v in (error.headers or {}).items()},
             ) from error
+        except OSError as cause:
+            raise self._transport_error(cause, url) from cause
 
     # -------------------------------------------------------- deferred jobs
 
