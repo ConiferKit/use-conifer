@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import io
+import ssl
 import sys
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,6 +24,7 @@ from conifer_sdk import (  # noqa: E402
     ConiferAuthError,
     ConiferBadRequestError,
     ConiferCapabilityError,
+    ConiferConnectionError,
     ConiferCostCeilingError,
     ConiferConflictError,
     ConiferError,
@@ -118,6 +121,13 @@ def client(transport, **kwargs):
 
 
 class ChatTests(unittest.TestCase):
+    def test_a_url_error_wrapping_a_timeout_is_a_timeout_error_on_chat_too(self):
+        def transport(*args):
+            raise urllib.error.URLError(TimeoutError("timed out"))
+
+        with self.assertRaises(ConiferTimeoutError):
+            client(transport).chat(ChatRequest(model="m", messages=[{"role": "user", "content": "hi"}]))
+
     def test_turn_sends_the_openai_wire_and_parses_the_receipt(self):
         calls, transport = scripted((200, RECEIPT_HEADERS, COMPLETION))
         completion = client(transport).chat(
@@ -683,6 +693,57 @@ class StreamTests(unittest.TestCase):
                     )
                 )
             )
+
+
+    def _open_with(self, failure):
+        with patch("conifer_sdk.client.urllib.request.urlopen", side_effect=failure):
+            return list(Conifer(api_key="test").stream(ChatRequest(model="m", messages=[])))
+
+    def test_an_unreachable_gateway_is_a_connection_error(self):
+        refused = urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
+        with self.assertRaises(ConiferConnectionError) as caught:
+            self._open_with(refused)
+        self.assertIsInstance(caught.exception, ConiferError)
+        self.assertIn("could not reach the gateway", str(caught.exception))
+
+    def test_a_socket_timeout_opening_the_stream_is_a_timeout_error(self):
+        with self.assertRaises(ConiferTimeoutError) as caught:
+            self._open_with(TimeoutError("timed out"))
+        self.assertIsInstance(caught.exception, ConiferError)
+
+    def test_a_url_error_wrapping_a_timeout_is_a_timeout_error(self):
+        with self.assertRaises(ConiferTimeoutError):
+            self._open_with(urllib.error.URLError(TimeoutError("timed out")))
+
+    def test_a_tls_trust_store_failure_carries_the_chat_hint(self):
+        cert = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        with self.assertRaises(ConiferConnectionError) as caught:
+            self._open_with(urllib.error.URLError(cert))
+        self.assertIn("TLS certificate verification failed", str(caught.exception))
+        self.assertIn("pip install certifi", str(caught.exception))
+
+    def test_an_http_error_is_still_its_status_class(self):
+        failure = urllib.error.HTTPError(
+            "http://x", 401, "Unauthorized", {}, io.BytesIO(b'{"error":{"type":"invalid_request_error","code":"invalid_api_key","message":"no"}}')
+        )
+        with self.assertRaises(ConiferAuthError):
+            self._open_with(failure)
+
+    def test_a_read_timeout_mid_stream_is_a_timeout_error(self):
+        class StalledResponse(SseResponse):
+            def __iter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"pi"}}]}\n'
+                yield b'\n'
+                raise TimeoutError("timed out")
+
+        body = StalledResponse()
+        seen = []
+        with patch("conifer_sdk.client.urllib.request.urlopen", return_value=body):
+            with self.assertRaises(ConiferTimeoutError):
+                for chunk in Conifer(api_key="test").stream(ChatRequest(model="m", messages=[])):
+                    seen.append(chunk)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(body.closed)
 
 
 class ServerFallbackTests(unittest.TestCase):
